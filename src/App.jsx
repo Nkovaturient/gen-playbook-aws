@@ -1,6 +1,9 @@
 import { useState, useEffect } from "react";
 import { generateClient } from "aws-amplify/data";
 import { useAuthenticator } from "@aws-amplify/ui-react";
+import EvalsTab from "./components/EvalsTab";
+import AgitaTab from "./components/AgitaTab";
+import { canonicalPayload, heuristicEval, parseEval } from "./lib/evals";
 
 const client = generateClient();
 
@@ -97,11 +100,6 @@ const STATUS_LABELS = {
   IN_PROGRESS: "In Progress", TESTED: "Tested", PROVEN: "Proven ✓",
 };
 
-function generateHash() {
-  return "0x" + Math.random().toString(16).slice(2, 10).toUpperCase() +
-    Date.now().toString(16).slice(-6).toUpperCase();
-}
-
 function formatDate(iso) {
   return new Date(iso).toLocaleDateString("en-IN", {
     day: "2-digit", month: "short", year: "numeric",
@@ -190,9 +188,31 @@ function StatusBadge({ status, theme }) {
 }
 
 // ─── Comic Panel (Entry Card) ─────────────────────────────────
-function ComicPanel({ entry, theme, onEdit, onDelete }) {
+function ComicPanel({ entry, theme, onEdit, onDelete, onVerify }) {
   const t = THEMES[theme];
   const [expanded, setExpanded] = useState(false);
+  const [verify, setVerify] = useState("idle");
+  const ev = parseEval(entry);
+
+  async function runVerify() {
+    if (!onVerify) return;
+    setVerify("checking");
+    try {
+      const result = await onVerify(entry);
+      setVerify(result);
+    } catch {
+      setVerify("error");
+    }
+  }
+
+  const verifyText = {
+    idle: "",
+    checking: "Checking…",
+    verified: "✓ Verified",
+    tampered: "✗ Tampered",
+    unsealed: "Unsealed",
+    error: "Verify failed",
+  }[verify];
 
   return (
     <div style={{
@@ -241,7 +261,25 @@ function ComicPanel({ entry, theme, onEdit, onDelete }) {
             {entry.title}
           </span>
         </div>
-        <StatusBadge status={entry.status} theme={theme} />
+        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          {entry.qualityScore != null && (
+            <span
+              title={`Quality score ${ev.score}/100`}
+              style={{
+                fontFamily: t.bodyFont,
+                fontSize: "10px",
+                fontWeight: "700",
+                color: t.accent3,
+                border: `1px solid ${t.accent3}`,
+                borderRadius: "3px",
+                padding: "2px 6px",
+              }}
+            >
+              {ev.score}
+            </span>
+          )}
+          <StatusBadge status={entry.status} theme={theme} />
+        </div>
       </div>
 
       <div style={{ padding: "12px 14px", position: "relative", zIndex: 1 }}>
@@ -316,10 +354,46 @@ function ComicPanel({ entry, theme, onEdit, onDelete }) {
               color: theme === "NEON" ? t.accent3 : t.textMuted,
               opacity: 0.7,
             }}>
-              {entry.provenanceHash}
+              {entry.seq != null ? `#${entry.seq} · ` : ""}
+              {entry.provenanceHash
+                ? String(entry.provenanceHash).slice(0, 22) + "…"
+                : "unsealed"}
             </span>
+            {verifyText && (
+              <span
+                style={{
+                  fontFamily: t.bodyFont,
+                  fontSize: "8px",
+                  fontWeight: "700",
+                  color:
+                    verify === "verified"
+                      ? "#00c07a"
+                      : verify === "checking"
+                        ? t.textMuted
+                        : t.accent2,
+                }}
+              >
+                {verifyText}
+              </span>
+            )}
           </div>
           <div style={{ display: "flex", gap: "6px" }}>
+            <button
+              onClick={runVerify}
+              disabled={verify === "checking"}
+              style={{
+                background: "transparent",
+                border: `1px solid ${t.accent1}`,
+                color: t.accent1,
+                borderRadius: "3px",
+                padding: "3px 8px",
+                fontSize: "10px",
+                fontFamily: t.bodyFont,
+                cursor: verify === "checking" ? "wait" : "pointer",
+              }}
+            >
+              Verify
+            </button>
             <button
               onClick={() => setExpanded(!expanded)}
               style={{
@@ -379,6 +453,16 @@ function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAs
     title: "", prompt: "", output: "", tool: "CLAUDE", status: "IN_PROGRESS",
     tags: [], modelVersion: "", context: "",
   });
+  const [aiError, setAiError] = useState("");
+
+  let evalPreview = null;
+  if (form.evalJson) {
+    try {
+      evalPreview = JSON.parse(form.evalJson);
+    } catch {
+      evalPreview = null;
+    }
+  }
 
   const toggle = (tag) => {
     setForm(f => ({
@@ -452,7 +536,27 @@ function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAs
 
         {/* AI Assist button */}
         <button
-          onClick={() => onAIAssist(form, (suggestion) => setForm(f => ({ ...f, ...suggestion })))}
+          onClick={() => {
+            setAiError("");
+            onAIAssist(form, (suggestion) => {
+              if (suggestion?.error) {
+                setAiError(suggestion.error);
+                return;
+              }
+              setForm(f => ({
+                ...f,
+                output: suggestion.output || f.output,
+                tags: Array.isArray(suggestion.tags) && suggestion.tags.length ? suggestion.tags : f.tags,
+                modelVersion: suggestion.modelVersion || f.modelVersion,
+                status: suggestion.status || f.status,
+                improvedPrompt: suggestion.improvedPrompt || f.improvedPrompt || "",
+                evalJson: suggestion.eval
+                  ? JSON.stringify({ ...suggestion.eval, source: "ai", at: new Date().toISOString() })
+                  : f.evalJson,
+                evalSource: suggestion.eval ? "ai" : f.evalSource,
+              }));
+            });
+          }}
           disabled={aiLoading || !form.prompt}
           style={{
             marginTop: "8px",
@@ -469,8 +573,55 @@ function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAs
             opacity: (!form.prompt || aiLoading) ? 0.5 : 1,
           }}
         >
-          {aiLoading ? "🤖 AI thinking…" : "🤖 AI: Suggest Tags + Output"}
+          {aiLoading ? "🤖 AI thinking…" : "🤖 AI: Enrich + Prompt Review + Eval"}
         </button>
+        {aiError && (
+          <div style={{ marginTop: "6px", fontFamily: t.bodyFont, fontSize: "10px", color: t.accent2 }}>
+            {aiError}
+          </div>
+        )}
+
+        {form.improvedPrompt && (
+          <div style={{
+            marginTop: "10px",
+            border: `1.5px solid ${t.accent3}`,
+            borderRadius: t.cornerStyle || "4px",
+            padding: "10px 12px",
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "6px", flexWrap: "wrap" }}>
+              <span style={{ fontFamily: t.bodyFont, fontSize: "9px", letterSpacing: "1.5px", color: t.accent3, textTransform: "uppercase" }}>
+                AI prompt review
+              </span>
+              <button
+                type="button"
+                onClick={() => setForm(f => ({ ...f, prompt: f.improvedPrompt }))}
+                style={{
+                  background: "transparent",
+                  border: `1px solid ${t.accent1}`,
+                  color: t.accent1,
+                  borderRadius: "3px",
+                  padding: "3px 8px",
+                  fontSize: "10px",
+                  fontFamily: t.bodyFont,
+                  cursor: "pointer",
+                }}
+              >
+                Use improved prompt
+              </button>
+            </div>
+            <div style={{ fontFamily: t.bodyFont, fontSize: "11px", color: t.text, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+              {form.improvedPrompt}
+            </div>
+          </div>
+        )}
+
+        {evalPreview && (
+          <div style={{ marginTop: "8px", fontFamily: t.bodyFont, fontSize: "10px", color: t.textMuted }}>
+            AI quality score:{" "}
+            <strong style={{ color: t.accent1 }}>{evalPreview.score}/100</strong>
+            {evalPreview.summary ? ` — ${evalPreview.summary}` : ""}
+          </div>
+        )}
 
         <label style={labelStyle}>Output / Result</label>
         <textarea style={{ ...inputStyle, minHeight: "70px", resize: "vertical" }}
@@ -557,7 +708,10 @@ function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAs
 // ─── Main App ─────────────────────────────────────────────────
 export default function App() {
   const { signOut, user } = useAuthenticator();
-  const [theme, setTheme] = useState("NEON");
+  const [theme, setTheme] = useState(() => {
+    const saved = localStorage.getItem("playbook_theme");
+    return saved && THEMES[saved] ? saved : "NEON";
+  });
   const [entries, setEntries] = useState([]);
   const [showForm, setShowForm] = useState(false);
   const [editEntry, setEditEntry] = useState(null);
@@ -566,13 +720,12 @@ export default function App() {
   const [filterStatus, setFilterStatus] = useState("ALL");
   const [aiLoading, setAiLoading] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState("PLAYBOOK");
+  const [deepScanId, setDeepScanId] = useState(null);
 
   const t = THEMES[theme];
 
   useEffect(() => {
-    const savedTheme = localStorage.getItem("playbook_theme");
-    if (savedTheme && THEMES[savedTheme]) setTheme(savedTheme);
-
     const sub = client.models.PlaybookEntry.observeQuery().subscribe({
       next: ({ items }) => {
         setEntries(
@@ -592,47 +745,113 @@ export default function App() {
     localStorage.setItem("playbook_theme", th);
   }
 
-  // ── AI Assist ───────────────────────────────────────────────
+  // ── AI Assist (server-side Lambda → OpenRouter free models) ──
   async function handleAIAssist(form, callback) {
     setAiLoading(true);
     try {
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-6",
-          max_tokens: 1000,
-          messages: [{
-            role: "user",
-            content: `You are an AI assistant helping categorize a GenAI playbook entry. Given this prompt/use-case, respond ONLY with a JSON object (no markdown, no backticks):
-{
-  "output": "Brief description of what this use case produces and why it works",
-  "tags": ["TAG1", "TAG2"],
-  "modelVersion": "suggested model if inferable",
-  "status": "IN_PROGRESS|TESTED|PROVEN"
-}
-
-Available tags: ${TAGS.join(", ")}
-
-Prompt/Use-case: "${form.prompt}"
-Tool: ${form.tool}
-Title: ${form.title || "(none yet)"}`
-          }]
-        })
+      const res = await client.queries.enrichEntry({
+        prompt: form.prompt,
+        title: form.title || "",
+        tool: form.tool || "OTHER",
+        allowedTags: TAGS,
       });
-      const data = await res.json();
-      const text = data.content?.find(b => b.type === "text")?.text || "{}";
-      const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
-      callback(parsed);
+      let data = res?.data;
+      if (typeof data === "string") {
+        try { data = JSON.parse(data); } catch { data = null; }
+      }
+      if (res?.errors?.length) callback({ error: res.errors[0].message });
+      else if (!data || data.error) callback({ error: data?.error || "AI assist failed." });
+      else callback(data);
     } catch (e) {
-      callback({ output: "AI assist failed — fill manually." });
+      callback({ error: e?.message || "AI assist failed." });
     }
     setAiLoading(false);
   }
 
+  async function sealProvenance(entry) {
+    const res = await client.queries.sealEntry({
+      payload: canonicalPayload(entry),
+      prevHash: entry.prevHash || "",
+    });
+    return res?.data || "";
+  }
+
+  async function handleVerify(entry) {
+    if (!entry.provenanceHash || !entry.provenanceAlgo) return "unsealed";
+    try {
+      const expected = await sealProvenance(entry);
+      if (!expected) return "error";
+      return expected === entry.provenanceHash ? "verified" : "tampered";
+    } catch {
+      return "error";
+    }
+  }
+
+  async function handleDeepScan(entry) {
+    setDeepScanId(entry.id);
+    try {
+      const res = await client.queries.enrichEntry({
+        prompt: entry.prompt,
+        title: entry.title || "",
+        tool: entry.tool || "OTHER",
+        allowedTags: TAGS,
+      });
+      let data = res?.data;
+      if (typeof data === "string") {
+        try { data = JSON.parse(data); } catch { data = null; }
+      }
+      if (data && !data.error && data.eval) {
+        const at = new Date().toISOString();
+        const evalObj = { ...data.eval, source: "ai", at, improvedPrompt: data.improvedPrompt || "" };
+        await client.models.PlaybookEntry.update({
+          id: entry.id,
+          qualityScore: Math.max(0, Math.min(100, Math.round(Number(evalObj.score) || 0))),
+          evalJson: JSON.stringify(evalObj),
+          evalSource: "ai",
+          evalAt: at,
+        });
+      }
+    } catch (e) {
+      console.error("Deep scan failed", e);
+    }
+    setDeepScanId(null);
+  }
+
   async function handleSave(form) {
     if (!form.title || !form.prompt) return;
-    const payload = {
+    const now = new Date().toISOString();
+
+    let seq;
+    let prevHash;
+    if (editEntry) {
+      seq = Number.isFinite(Number(editEntry.seq)) ? Number(editEntry.seq) : 1;
+      prevHash = editEntry.prevHash || "";
+    } else {
+      const top = entries.reduce(
+        (best, e) => (Number(e.seq || 0) > Number(best?.seq || 0) ? e : best),
+        null,
+      );
+      seq = Number(top?.seq || 0) + 1;
+      prevHash = top?.provenanceHash || "GENESIS";
+    }
+
+    let evalObj = heuristicEval({ ...form, seq, prevHash });
+    let evalSource = "heuristic";
+    if (form.evalSource === "ai" && form.evalJson) {
+      try {
+        const parsed = JSON.parse(form.evalJson);
+        if (parsed && parsed.dimensions) {
+          evalObj = { ...parsed, source: "ai" };
+          evalSource = "ai";
+        }
+      } catch {
+        // keep heuristic
+      }
+    }
+    const qualityScore = Math.max(0, Math.min(100, Math.round(Number(evalObj.score) || 0)));
+    const evalJson = JSON.stringify({ ...evalObj, score: qualityScore, at: now });
+
+    const content = {
       title: form.title,
       prompt: form.prompt,
       output: form.output || "",
@@ -641,14 +860,31 @@ Title: ${form.title || "(none yet)"}`
       tags: form.tags || [],
       modelVersion: form.modelVersion || "",
       context: form.context || "",
+      seq,
+      prevHash,
     };
+
+    let provenanceHash = "";
+    try {
+      provenanceHash = await sealProvenance(content);
+    } catch (e) {
+      console.error("Provenance seal failed", e);
+    }
+
+    const dbPayload = {
+      ...content,
+      provenanceHash: provenanceHash || null,
+      provenanceAlgo: "hmac-sha256-chain-v1",
+      qualityScore,
+      evalJson,
+      evalSource,
+      evalAt: now,
+    };
+
     if (editEntry) {
-      await client.models.PlaybookEntry.update({ id: editEntry.id, ...payload });
+      await client.models.PlaybookEntry.update({ id: editEntry.id, ...dbPayload });
     } else {
-      await client.models.PlaybookEntry.create({
-        ...payload,
-        provenanceHash: generateHash(),
-      });
+      await client.models.PlaybookEntry.create(dbPayload);
     }
     setShowForm(false);
     setEditEntry(null);
@@ -804,6 +1040,37 @@ Title: ${form.title || "(none yet)"}`
 
         <div style={{ maxWidth: "1200px", margin: "0 auto", padding: "20px 20px 0" }}>
 
+          {/* ── Tabs ───────────────────────────────────────── */}
+          <div style={{ display: "flex", gap: "8px", marginBottom: "18px", flexWrap: "wrap" }}>
+            {[
+              { id: "PLAYBOOK", label: "Playbook" },
+              { id: "EVALS", label: "Evals" },
+              { id: "AGITA", label: "AGI-ta" },
+            ].map(item => (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                style={{
+                  background: tab === item.id ? t.accent1 : "transparent",
+                  border: `2px solid ${t.accent1}`,
+                  color: tab === item.id ? (theme === "NEON" ? "#000" : "#fff") : t.accent1,
+                  borderRadius: t.cornerStyle || "4px",
+                  padding: "8px 16px",
+                  fontSize: "11px",
+                  fontFamily: t.headerFont,
+                  letterSpacing: "2px",
+                  textTransform: "uppercase",
+                  cursor: "pointer",
+                  fontWeight: "700",
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {tab === "PLAYBOOK" && (
+            <>
           {/* ── Stats bar ──────────────────────────────────── */}
           <div style={{
             display: "grid",
@@ -946,6 +1213,7 @@ Title: ${form.title || "(none yet)"}`
                   theme={theme}
                   onEdit={handleEdit}
                   onDelete={handleDelete}
+                  onVerify={handleVerify}
                 />
               ))}
             </div>
@@ -969,10 +1237,18 @@ Title: ${form.title || "(none yet)"}`
                 PLAYBOOK_STORE · {entries.length} entries · {user?.signInDetails?.loginId || user?.username || "signed in"}
               </span>
               <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "9px", color: t.accent3, letterSpacing: "1px" }}>
-                Amplify Data · Cognito email auth
+                Amplify Data · Cognito email auth · OpenRouter free AI · HMAC provenance
               </span>
             </div>
           )}
+            </>
+          )}
+
+          {tab === "EVALS" && (
+            <EvalsTab entries={entries} t={t} onDeepScan={handleDeepScan} deepScanId={deepScanId} />
+          )}
+
+          {tab === "AGITA" && <AgitaTab t={t} />}
         </div>
       </div>
 
