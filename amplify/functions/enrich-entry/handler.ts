@@ -39,47 +39,128 @@ Rules:
 - "tags" must be chosen ONLY from the allowed tags list in the user message.
 - Be concise.`;
 
-function extractJson(text) {
+interface EnrichArgs {
+  prompt?: string | null;
+  title?: string | null;
+  tool?: string | null;
+  allowedTags?: (string | null)[] | null;
+}
+
+interface EnrichEvent {
+  arguments?: EnrichArgs | null;
+  identity?: Record<string, unknown> | null;
+}
+
+interface RawDimensions {
+  clarity?: unknown;
+  specificity?: unknown;
+  context?: unknown;
+  modelUnderstanding?: unknown;
+  outputEffectiveness?: unknown;
+  readiness?: unknown;
+}
+
+interface RawEval {
+  score?: unknown;
+  dimensions?: RawDimensions | null;
+  grade?: string;
+  summary?: string;
+  strengths?: unknown;
+  gaps?: unknown;
+  nextSteps?: unknown;
+}
+
+interface RawAiResult {
+  output?: string;
+  tags?: unknown;
+  modelVersion?: string;
+  status?: string;
+  improvedPrompt?: string;
+  eval?: RawEval | null;
+}
+
+interface NormalizedEval {
+  score: number;
+  dimensions: {
+    clarity: number;
+    specificity: number;
+    context: number;
+    modelUnderstanding: number;
+    outputEffectiveness: number;
+    readiness: number;
+  };
+  grade: string;
+  summary: string;
+  strengths: string[];
+  gaps: string[];
+  nextSteps: string[];
+}
+
+interface NormalizedResult {
+  output: string;
+  tags: string[];
+  modelVersion: string;
+  status: string;
+  improvedPrompt: string;
+  eval: NormalizedEval;
+  source: 'ai';
+  model: string;
+}
+
+interface ErrorResult {
+  error: string;
+}
+
+interface ChatCompletionResponse {
+  choices?: {
+    message?: {
+      content?: string;
+    };
+  }[];
+}
+
+function extractJson(text: string): RawAiResult | null {
   if (!text) return null;
   const cleaned = String(text).replace(/```json/gi, '').replace(/```/g, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start === -1 || end === -1 || end <= start) return null;
   try {
-    return JSON.parse(cleaned.slice(start, end + 1));
+    return JSON.parse(cleaned.slice(start, end + 1)) as RawAiResult;
   } catch {
     return null;
   }
 }
 
-function toScore(value, fallback = 50) {
+function toScore(value: unknown, fallback = 50): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-function stringList(value, max = 3) {
+function stringList(value: unknown, max = 3): string[] {
   if (!Array.isArray(value)) return [];
-  return value
+  return (value as unknown[])
     .map((x) => String(x || '').trim())
     .filter(Boolean)
     .slice(0, max);
 }
 
-function normalize(parsed, allowedTags, model) {
+function normalize(parsed: RawAiResult, allowedTags: string[], model: string): NormalizedResult {
   const allowed = new Set(allowedTags);
-  const rawTags = Array.isArray(parsed.tags) ? parsed.tags : [];
+  const rawTags: unknown[] = Array.isArray(parsed.tags) ? parsed.tags : [];
   const tags = rawTags
     .map((t) => String(t || '').trim().toUpperCase())
     .filter((t) => allowed.has(t))
     .slice(0, 8);
 
-  const status = ['IN_PROGRESS', 'TESTED', 'PROVEN'].includes(parsed.status)
-    ? parsed.status
-    : 'IN_PROGRESS';
+  const status =
+    typeof parsed.status === 'string' && ['IN_PROGRESS', 'TESTED', 'PROVEN'].includes(parsed.status)
+      ? parsed.status
+      : 'IN_PROGRESS';
 
-  const dims = parsed.eval && typeof parsed.eval === 'object' ? parsed.eval : {};
-  const rawDims = dims.dimensions && typeof dims.dimensions === 'object' ? dims.dimensions : {};
+  const dims: RawEval = parsed.eval && typeof parsed.eval === 'object' ? parsed.eval : {};
+  const rawDims: RawDimensions = dims.dimensions && typeof dims.dimensions === 'object' ? dims.dimensions : {};
   const dimensions = {
     clarity: toScore(rawDims.clarity),
     specificity: toScore(rawDims.specificity),
@@ -121,8 +202,8 @@ function normalize(parsed, allowedTags, model) {
   };
 }
 
-export const handler = async (event) => {
-  const args = event?.arguments || {};
+export const handler = async (event: EnrichEvent): Promise<NormalizedResult | ErrorResult> => {
+  const args: EnrichArgs = event?.arguments || {};
   const prompt = String(args.prompt || '').trim();
   const title = String(args.title || '').trim();
   const tool = String(args.tool || 'OTHER').trim();
@@ -139,9 +220,9 @@ export const handler = async (event) => {
     };
   }
 
-  const allowedTags =
+  const allowedTags: string[] =
     Array.isArray(args.allowedTags) && args.allowedTags.length
-      ? args.allowedTags.map((t) => String(t).toUpperCase())
+      ? args.allowedTags.filter((t): t is string => typeof t === 'string').map((t) => t.toUpperCase())
       : DEFAULT_TAGS;
 
   const models = String(process.env.OPENROUTER_MODELS || '')
@@ -189,7 +270,7 @@ export const handler = async (event) => {
         continue;
       }
 
-      const data = await res.json();
+      const data = (await res.json()) as ChatCompletionResponse;
       const text = data?.choices?.[0]?.message?.content || '';
       const parsed = extractJson(text);
       if (!parsed) {
@@ -198,7 +279,8 @@ export const handler = async (event) => {
       }
       return normalize(parsed, allowedTags, model);
     } catch (err) {
-      lastError = `${model}: ${String(err && err.message ? err.message : err)}`;
+      const message = err instanceof Error ? err.message : String(err);
+      lastError = `${model}: ${message}`;
     }
   }
 

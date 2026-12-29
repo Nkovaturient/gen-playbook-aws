@@ -1,7 +1,20 @@
 import { createHmac } from 'node:crypto';
 
-export const handler = async (event) => {
-  const args = event?.arguments || {};
+interface SealArgs {
+  payload?: string | null;
+  prevHash?: string | null;
+}
+
+interface SealEvent {
+  arguments?: SealArgs | null;
+  identity?: {
+    sub?: string;
+    username?: string;
+  } | null;
+}
+
+export const handler = async (event: SealEvent): Promise<string> => {
+  const args: SealArgs = event?.arguments || {};
   const payload = String(args.payload ?? '');
   const prevHash = String(args.prevHash ?? '');
 

@@ -56,6 +56,6 @@ export type Schema = ClientSchema<typeof schema>;
 export const data = defineData({
   schema,
   authorizationModes: {
-    defaultAuthorizationMode: '«FREEPI_SECRET:SECRET_60»',
+    defaultAuthorizationMode: 'userPool',
   },
 });
