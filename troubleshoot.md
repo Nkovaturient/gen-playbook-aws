@@ -165,3 +165,75 @@ frontend:
 - Stub Cognito IDs for local UI testing.
 - Put app dependencies in `amplify/package.json`.
 - Push backend changes without running `npx tsc --noEmit -p amplify/tsconfig.json` first.
+
+---
+
+## 6. "I can't create any panel" (no panel appears, no message)
+
+This is almost always a **frontend-visible, backend-silent** failure: Amplify Data v6 returns
+`{ data, errors }` instead of throwing, so a rejected mutation just does nothing.
+The app now surfaces it: `SAVE FAILED: …` inside the modal, `⚠ …` in the header, and the
+full payload in the browser console (`[PlaybookEntry mutation] AppSync errors`).
+
+### 1. Read the error the UI now shows
+
+| Error message | Real cause | Fix |
+|---|---|---|
+| `Not Authorized to access createPlaybookEntry on type Mutation` | Cognito session expired, or you are not signed in, or the AppSync API deployed without the `owner` rule | Sign out → sign in again. Then confirm `amplify/data/resource.ts` has `allow.owner()` and that the last `pipeline-deploy` is green |
+| `Variable 'x' has coerced Null value for NonNull type` / `Field 'x' is not defined` | `amplify_outputs.json` / deployed schema is older than `src/App.jsx` | Push the latest `amplify/data/resource.ts` (Hosting builds it) or `npx ampx sandbox` locally |
+| `Network error` / `Failed to fetch` | Wrong/absent `amplify_outputs.json`, or API endpoint unreachable | Regenerate outputs (below) |
+| `Server returned no data` | Response went through with no `data` — same as auth/schema skew | Same as above |
+
+### 2. Check the request in DevTools
+
+1. Open the deployed `*.amplifyapp.com` URL (not `vite preview`).
+2. DevTools → **Network** → filter `graphql` → click **+ New Panel** → **Add to Playbook**.
+3. Open the `POST /graphql` request:
+   - **Request headers** → `authorization: Bearer …` must be present (Cognito ID token). Missing ⇒ not signed in ⇒ owner rule rejects.
+   - **Payload** → `operationName: "CreatePlaybookEntry"`, `variables.input` shows the exact fields sent.
+   - **Response** → `{ "data": null, "errors": [ { "message": "…", "errorType": "Unauthorized" | "DynamoDB:…" } ] }`.
+   The message text is the whole answer — it names the field or the authorization rule.
+
+### 3. Console
+
+`Error: [PlaybookEntry mutation] AppSync errors` plus the raw `errors[]`.
+Also `Amplify.configure` logs the config it resolved: confirm `data.url` is your real
+AppSync URL, not `localstubclient`-era stubbing.
+
+### 4. Local dev needs real outputs
+
+`amplify_outputs.json` is gitignored and **not in the repo**. Without it `npm run dev`
+fails at `import outputs from '../amplify_outputs.json'`. Generate the real one
+(AWS credentials required):
+
+```bash
+npx ampx generate outputs --app-id d1r8vx2jwuf0v4 --branch main
+npm run dev
+```
+
+Never hand-write or commit a stub — that is how the `localstubclient` signup failure in
+section 4 happens.
+
+### 5. Is it the backend deploy?
+
+A red/behind Hosting build means the API schema on AWS is behind your code.
+Check `git status` (clean = nothing local), the last Amplify Hosting build, then:
+
+```bash
+npx tsc --noEmit -p amplify/tsconfig.json   # must exit 0 before pushing backend changes
+npm run build                               # needs amplify_outputs.json
+```
+
+### 6. Quick isolation test
+
+If `authenticated` queries work but the mutation does not, the problem is the mutation's
+authorization/schema, not the frontend. In the browser console after signing in:
+
+```js
+const m = await (await import('aws-amplify/data')).generateClient()
+  .models.PlaybookEntry.create({ title: 't', prompt: 'p' })
+console.log(m)   // m.errors[0].message is the definitive answer
+```
+
+**Do** read `errors[0].message` before touching code. **Don't** assume "server issue" —
+in this stack it is usually an expired Cognito token or schema/outputs skew.

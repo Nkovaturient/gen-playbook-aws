@@ -447,7 +447,7 @@ function ComicPanel({ entry, theme, onEdit, onDelete, onVerify }) {
 }
 
 // ─── Entry Form Modal ─────────────────────────────────────────
-function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAssist }) {
+function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAssist, saveError, saving }) {
   const t = THEMES[theme];
   const [form, setForm] = useState(editEntry || {
     title: "", prompt: "", output: "", tool: "CLAUDE", status: "IN_PROGRESS",
@@ -661,8 +661,25 @@ function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAs
           onChange={e => setForm(f => ({ ...f, context: e.target.value }))}
           placeholder="Setup notes, constraints, background..." />
 
+        {saveError && (
+          <div style={{
+            marginTop: "16px",
+            padding: "10px 12px",
+            border: `2px solid ${t.accent2}`,
+            background: theme === "NEON" ? "#2a0a0a" : "#fff0f0",
+            color: theme === "NEON" ? "#ff9a9a" : "#8b0000",
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: "11px",
+            lineHeight: 1.5,
+            wordBreak: "break-word",
+          }}>
+            <strong>SAVE FAILED:</strong> {saveError}
+          </div>
+        )}
+
         <div style={{ display: "flex", gap: "10px", marginTop: "20px" }}>
           <button
+            disabled={saving}
             onClick={() => onSave(form)}
             style={{
               flex: 1,
@@ -679,7 +696,7 @@ function EntryForm({ theme, onSave, onClose, editEntry = null, aiLoading, onAIAs
               fontWeight: "700",
             }}
           >
-            {editEntry ? "Update Panel" : "Add to Playbook"}
+            {saving ? "Saving…" : (editEntry ? "Update Panel" : "Add to Playbook")}
           </button>
           <button
             onClick={onClose}
@@ -722,6 +739,9 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState("PLAYBOOK");
   const [deepScanId, setDeepScanId] = useState(null);
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [subError, setSubError] = useState("");
 
   const t = THEMES[theme];
 
@@ -734,8 +754,13 @@ export default function App() {
           ),
         );
         setLoading(false);
+        setSubError("");
       },
-      error: () => setLoading(false),
+      error: (e) => {
+        console.error("[PlaybookEntry.observeQuery] failed", e);
+        setSubError(e?.message || "Subscription failed — cannot load panels.");
+        setLoading(false);
+      },
     });
     return () => sub.unsubscribe();
   }, []);
@@ -818,7 +843,12 @@ export default function App() {
   }
 
   async function handleSave(form) {
-    if (!form.title || !form.prompt) return;
+    if (!form.title || !form.prompt) {
+      setSaveError("Title and Prompt are required.");
+      return;
+    }
+    setSaveError("");
+    setSaving(true);
     const now = new Date().toISOString();
 
     let seq;
@@ -881,17 +911,43 @@ export default function App() {
       evalAt: now,
     };
 
-    if (editEntry) {
-      await client.models.PlaybookEntry.update({ id: editEntry.id, ...dbPayload });
-    } else {
-      await client.models.PlaybookEntry.create(dbPayload);
+    // NOTE: Amplify Data returns { data, errors } instead of throwing, so a
+    // rejected mutation would otherwise fail completely silently.
+    try {
+      const res = editEntry
+        ? await client.models.PlaybookEntry.update({ id: editEntry.id, ...dbPayload })
+        : await client.models.PlaybookEntry.create(dbPayload);
+      if (res?.errors?.length) {
+        console.error("[PlaybookEntry mutation] AppSync errors", res.errors, res.data);
+        setSaveError(res.errors.map((e) => e.message).join(" · "));
+        return;
+      }
+      if (!res?.data) {
+        console.error("[PlaybookEntry mutation] empty response", res);
+        setSaveError("Server returned no data. Check that you are signed in and the API is deployed.");
+        return;
+      }
+      setShowForm(false);
+      setEditEntry(null);
+    } catch (e) {
+      console.error("[PlaybookEntry mutation] network/transport error", e);
+      setSaveError(e?.message || "Network error while saving.");
+    } finally {
+      setSaving(false);
     }
-    setShowForm(false);
-    setEditEntry(null);
   }
 
   async function handleDelete(id) {
-    await client.models.PlaybookEntry.delete({ id });
+    try {
+      const res = await client.models.PlaybookEntry.delete({ id });
+      if (res?.errors?.length) {
+        console.error("[PlaybookEntry.delete] AppSync errors", res.errors);
+        setSubError(res.errors.map((e) => e.message).join(" · "));
+      }
+    } catch (e) {
+      console.error("[PlaybookEntry.delete] failed", e);
+      setSubError(e?.message || "Delete failed.");
+    }
   }
 
   function handleEdit(entry) {
@@ -1017,6 +1073,19 @@ export default function App() {
             >
               + New Panel
             </button>
+            {subError && (
+              <span style={{
+                fontFamily: "'JetBrains Mono', monospace",
+                fontSize: "10px",
+                color: "#ff6b6b",
+                maxWidth: "340px",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }} title={subError}>
+                ⚠ {subError}
+              </span>
+            )}
             <button
               onClick={signOut}
               style={{
@@ -1261,6 +1330,8 @@ export default function App() {
           editEntry={editEntry}
           aiLoading={aiLoading}
           onAIAssist={handleAIAssist}
+          saveError={saveError}
+          saving={saving}
         />
       )}
     </>
