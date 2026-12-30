@@ -83,6 +83,47 @@ const THEMES = {
   },
 };
 
+// ─── Contrast helpers ────────────────────────────────────────
+// Keeps text readable when a colour from one theme is painted on a
+// surface from another (e.g. the theme toggles in the navbar).
+function hexToRgb(hex) {
+  const h = String(hex).replace("#", "");
+  const full = h.length === 3 ? h.split("").map(c => c + c).join("") : h;
+  return [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16));
+}
+function rgbToHex([r, g, b]) {
+  return "#" + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
+}
+function luminance(hex) {
+  const [r, g, b] = hexToRgb(hex).map(v => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrast(a, b) {
+  const la = luminance(a), lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+function blend(fgHex, bgHex, alpha) {
+  const f = hexToRgb(fgHex), b = hexToRgb(bgHex);
+  return rgbToHex(f.map((v, i) => b[i] + (v - b[i]) * alpha));
+}
+// Returns `preferred` if it reads on `bg`; otherwise nudges it toward
+// black/white until it does, so the hue survives but the text never vanishes.
+function readable(preferred, bg, min = 4.5) {
+  if (contrast(preferred, bg) >= min) return preferred;
+  // Pick whichever extreme reads better, then nudge `preferred` toward it
+  // only as far as needed so the hue survives.
+  const extremes = ["#ffffff", "#000000"].sort((x, y) => contrast(y, bg) - contrast(x, bg));
+  const toward = extremes[0];
+  for (let a = 0.15; a <= 1.0001; a += 0.15) {
+    const mixed = blend(toward, preferred, Math.min(a, 1));
+    if (contrast(mixed, bg) >= min) return mixed;
+  }
+  return toward;
+}
+
 const TOOLS = ["CLAUDE", "CHATGPT", "GROK", "GEMINI", "CURSOR", "OTHER"];
 const STATUSES = ["IN_PROGRESS", "TESTED", "PROVEN"];
 const TAGS = [
@@ -173,7 +214,9 @@ function StatusBadge({ status, theme }) {
     <span style={{
       padding: "3px 10px",
       background: theme === "NEON" ? `${color}22` : color,
-      color: theme === "NEON" ? color : (theme === "RETRO" && status === "TESTED" ? "#1a1a1a" : "#fff"),
+      color: theme === "NEON"
+        ? color
+        : readable(theme === "RETRO" && status === "TESTED" ? "#1a1a1a" : "#fff", color),
       border: `1.5px solid ${color}`,
       borderRadius: theme === "NEON" ? "2px" : "4px",
       fontSize: "10px",
@@ -253,7 +296,8 @@ function ComicPanel({ entry, theme, onEdit, onDelete, onVerify }) {
           <span style={{
             fontFamily: t.headerFont,
             fontSize: theme === "NEON" ? "13px" : "15px",
-            color: theme === "NEON" ? t.accent1 : (theme === "RETRO" ? "#fff" : t.text),
+            // header bar is accent1 in RETRO/MANGA (dark), so text must be tagText
+            color: theme === "NEON" ? t.accent1 : readable(t.tagText, t.accent1),
             fontWeight: "900",
             letterSpacing: theme === "NEON" ? "2px" : "1px",
             textTransform: "uppercase",
@@ -745,6 +789,12 @@ export default function App() {
 
   const t = THEMES[theme];
 
+  // Solid colour actually painted behind the navbar controls (the NEON
+  // masthead is a translucent accent tint over the page background).
+  const mastheadBg = theme === "NEON"
+    ? blend(t.accent1, t.bg, 0.08)
+    : (theme === "RETRO" ? t.accent1 : t.panelBg);
+
   useEffect(() => {
     const sub = client.models.PlaybookEntry.observeQuery().subscribe({
       next: ({ items }) => {
@@ -1033,14 +1083,23 @@ export default function App() {
 
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             {/* Theme toggle */}
-            {["NEON", "RETRO", "MANGA"].map(th => (
+            {["NEON", "RETRO", "MANGA"].map(th => {
+              const pal = THEMES[th];
+              const active = theme === th;
+              // Inactive chips are transparent over the navbar, so their label
+              // and border must be readable on *this* theme's masthead, not
+              // just tinted with the target theme's accent.
+              const chipFg = active
+                ? (th === "NEON" ? "#000" : "#fff")
+                : readable(pal.accent1, mastheadBg);
+              return (
               <button
                 key={th}
                 onClick={() => saveTheme(th)}
                 style={{
-                  background: theme === th ? THEMES[th].accent1 : "transparent",
-                  border: `2px solid ${THEMES[th].accent1}`,
-                  color: theme === th ? (th === "NEON" ? "#000" : "#fff") : THEMES[th].accent1,
+                  background: active ? pal.accent1 : "transparent",
+                  border: `2px solid ${active ? pal.accent1 : chipFg}`,
+                  color: chipFg,
                   borderRadius: "3px",
                   padding: "5px 10px",
                   fontSize: "10px",
@@ -1051,9 +1110,10 @@ export default function App() {
                   textTransform: "uppercase",
                 }}
               >
-                {THEMES[th].label}
+                {pal.label}
               </button>
-            ))}
+              );
+            })}
 
             <button
               onClick={() => { setEditEntry(null); setShowForm(true); }}
